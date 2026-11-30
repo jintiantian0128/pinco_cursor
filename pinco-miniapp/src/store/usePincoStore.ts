@@ -93,6 +93,7 @@ interface PincoState {
   loadMembership: () => Promise<void>
   bootstrap: () => Promise<void>
   refreshServiceHealth: () => Promise<void>
+  recoverPendingChat: () => Promise<void>
   setLaunchScene: (scene: string) => void
   openConversation: (scenario?: ConversationScenario, subtitle?: string) => void
   sendMessage: (content: string, type?: MessageItem['type'], media?: Pick<MessageItem, 'mediaUrl' | 'fileName' | 'duration'>, options?: { replaceFromMessageId?: string; requestId?: string }) => Promise<void>
@@ -140,8 +141,64 @@ const JOB_STORAGE_KEY = 'pinco_job_progress_v1'
 const TASKS_STORAGE_KEY = 'pinco_today_tasks_v1'
 const HISTORY_STORAGE_KEY = 'pinco_conversation_history_v1'
 const CURRENT_CONVERSATION_ID_KEY = 'pinco_current_conversation_id_v1'
+const PENDING_CHAT_KEY = 'pinco_pending_chat_v1'
+
+interface PendingChatRecord {
+  requestId: string
+  userMessageId: string
+  scenario: ConversationScenario
+  replaceFromMessageId?: string
+  interviewMode?: boolean
+  interviewRound?: number
+  interviewPosition?: string
+  taskId?: string
+  startedAt: number
+}
+
+let chatRecoveryPromise: Promise<void> | null = null
+const recoveredChatRequestIds = new Set<string>()
+
+const readPendingChat = (): PendingChatRecord | null => {
+  try {
+    const raw = Taro.getStorageSync(PENDING_CHAT_KEY)
+    if (!raw) return null
+    const value = typeof raw === 'string' ? JSON.parse(raw) : raw
+    if (value?.requestId && value?.userMessageId) return value as PendingChatRecord
+  } catch (error) {
+    console.warn('[Store] read pending chat recovery record failed', error)
+  }
+  return null
+}
+
+const writePendingChat = (record: PendingChatRecord | null) => {
+  try {
+    if (record) Taro.setStorageSync(PENDING_CHAT_KEY, JSON.stringify(record))
+    else Taro.removeStorageSync(PENDING_CHAT_KEY)
+  } catch (error) {
+    console.warn('[Store] save pending chat recovery record failed', error)
+  }
+}
 
 const newConversationId = () => `session-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+
+const requestChatTaskState = async (path: string, method: 'GET' | 'POST', data?: any, startedAt = Date.now()): Promise<any> => {
+  let attempt = 0
+  while (true) {
+    try {
+      return await apiRequest<any>(path, method, data, { requireCallContainer: true })
+    } catch (error: any) {
+      const statusCode = Number(error?.statusCode || 0)
+      const message = String(error?.message || error?.errMsg || error || '')
+      const retryable = statusCode === 429 || statusCode >= 500
+        || /timeout|timed out|network|fail|暂时不可用|连接|云托管/i.test(message)
+      if (!retryable || Date.now() - startedAt > 180000) throw error
+      attempt += 1
+      const delay = Math.min(5000, 700 * (2 ** Math.min(attempt - 1, 3)))
+      console.warn('[Store] chat task transport retry', { path, attempt, delay, statusCode })
+      await new Promise((resolve) => setTimeout(resolve, delay))
+    }
+  }
+}
 
 const getCurrentConversationId = () => {
   try {
@@ -594,6 +651,148 @@ export const usePincoStore = create<PincoState>((set, get) => ({
     await get().bootstrap()
   },
 
+  recoverPendingChat: async () => {
+    if (chatRecoveryPromise) return chatRecoveryPromise
+    chatRecoveryPromise = (async () => {
+      const pending = readPendingChat()
+      if (!pending) return
+
+      try {
+        if (!get().userProfile?.user_id) await get().bootstrap()
+        const userId = get().userProfile?.user_id
+        if (!userId) throw new Error('启动会话未完成，暂时无法恢复这条回复')
+
+        // App/page lifecycle hooks can run before the screen's loadMessages
+        // effect. Hydrate the local conversation here as well so recovery
+        // never drops the pending request just because React has not rendered
+        // the cached user turn yet.
+        let locallySavedMessages: MessageItem[] = []
+        try {
+          const raw = Taro.getStorageSync(STORAGE_KEY)
+          if (raw) locallySavedMessages = (JSON.parse(raw) as MessageItem[]).filter((message) => !message.transient)
+        } catch (error) {
+          console.warn('[Store] read local messages for recovery failed', error)
+        }
+        const messages = mergeMessages(
+          locallySavedMessages,
+          get().messages.filter((message) => (message.role === 'user' || message.role === 'assistant') && !message.transient),
+        )
+        set({ messages })
+        const userIndex = messages.findIndex((message) => message.id === pending.userMessageId)
+        const userMessage = userIndex >= 0 ? messages[userIndex] : null
+        if (!userMessage) {
+          writePendingChat(null)
+          set({ isSending: false, isStreaming: false, streamingContent: '' })
+          return
+        }
+
+        // If bootstrap already restored the persisted answer, just release the
+        // stale local spinner instead of replaying the model request.
+        const restoredAnswer = messages.slice(userIndex + 1).find((message) => message.role === 'assistant' && message.content?.trim())
+        if (restoredAnswer) {
+          recoveredChatRequestIds.add(pending.requestId)
+          writePendingChat(null)
+          set({ isSending: false, isStreaming: false, streamingContent: '' })
+          return
+        }
+
+        set({
+          conversationMeta: {
+            ...get().conversationMeta,
+            title: buildConversationTitle(pending.scenario),
+            scenario: pending.scenario,
+          },
+          isSending: true,
+          isStreaming: true,
+        })
+
+        const payload: any = {
+          user_id: userId,
+          scenario: pending.scenario,
+          replace_from_message_id: pending.replaceFromMessageId,
+          request_id: pending.requestId,
+          messages: messages.map((message) => ({ id: message.id, role: message.role, content: message.content })),
+        }
+        if (pending.interviewMode) {
+          payload.interview_mode = true
+          payload.interview_round = pending.interviewRound
+          payload.interview_position = pending.interviewPosition
+        }
+
+        const recoveryStartedAt = Date.now()
+        let taskState: any = await requestChatTaskState('/api/v1/chat/tasks', 'POST', payload, recoveryStartedAt)
+        if (taskState?.task_id) writePendingChat({ ...pending, taskId: String(taskState.task_id) })
+        let lastVisibleContent = ''
+        while (taskState?.status === 'queued' || taskState?.status === 'running') {
+          const currentContent = String(taskState.content || '')
+          if (currentContent !== lastVisibleContent) {
+            lastVisibleContent = currentContent
+            set({ streamingContent: currentContent })
+          }
+          if (Date.now() - recoveryStartedAt > 180000) throw new Error('CHAT_TASK_TIMEOUT: 等待模型回复超时，请重试上一问')
+          await new Promise((resolve) => setTimeout(resolve, 900))
+          taskState = await requestChatTaskState(
+            `/api/v1/chat/tasks/${encodeURIComponent(taskState.task_id)}?user_id=${encodeURIComponent(userId)}`,
+            'GET',
+            undefined,
+            recoveryStartedAt,
+          )
+        }
+
+        if (taskState?.status !== 'completed' || typeof taskState.result?.response !== 'string' || !taskState.result.response.trim()) {
+          const detail = taskState?.error?.message || '本次回复尚未完成，请重试上一问。'
+          throw new Error(detail)
+        }
+
+        recoveredChatRequestIds.add(pending.requestId)
+        const assistantId = `assistant-${pending.requestId}`
+        const currentMessages = get().messages
+        const alreadyAdded = currentMessages.some((message) => message.id === assistantId)
+        set({
+          messages: alreadyAdded ? currentMessages : [...currentMessages, {
+            id: assistantId,
+            role: 'assistant',
+            content: taskState.result.response,
+            type: 'text',
+            createdAt: Date.now(),
+            agentNextAction: normalizeAgentNextAction(taskState.result?.agent?.next_action),
+          }],
+          isSending: false,
+          isStreaming: false,
+          streamingContent: '',
+          serviceHealth: { ...get().serviceHealth, online: true, mockMode: false, summary: '模型服务正常' },
+        })
+        writePendingChat(null)
+        get().saveMessages()
+        trackProductEvent('chat.send.recovered', userId, { scenario: pending.scenario, source: 'foreground_resume' })
+      } catch (error: any) {
+        const message = String(error?.message || error || '恢复对话失败，请重试上一问')
+        console.warn('[Store] pending chat recovery failed', message)
+        recoveredChatRequestIds.add(pending.requestId)
+        writePendingChat(null)
+        const currentMessages = get().messages
+        const failureId = `chat-recovery-failed-${pending.requestId}`
+        if (!currentMessages.some((item) => item.id === failureId)) {
+          set({ messages: [...currentMessages, {
+            id: failureId,
+            role: 'assistant',
+            content: `刚才的回复没有及时回到页面。你的问题已经保留，可以点“重试上一问”继续。\n\n${message}`,
+            type: 'text',
+            createdAt: Date.now(),
+            transient: true,
+            quickActions: [{ label: '重试上一问', kind: 'retry_chat', prompt: get().messages.find((item) => item.id === pending.userMessageId)?.content || '', requestId: pending.requestId }],
+          }] })
+        }
+        set({ isSending: false, isStreaming: false, streamingContent: '' })
+      }
+    })()
+    try {
+      await chatRecoveryPromise
+    } finally {
+      chatRecoveryPromise = null
+    }
+  },
+
   setLaunchScene: (scene) => set({ launchScene: scene }),
 
   openConversation: (scenario = 'general', subtitle) => {
@@ -627,6 +826,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       createdAt: now,
     }
     const requestId = options?.requestId || `chat-${userMessage.id}-${Math.random().toString(36).slice(2, 8)}`
+    recoveredChatRequestIds.delete(requestId)
 
     set({
       messages: [...get().messages, userMessage],
@@ -635,6 +835,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       streamingContent: '',
       jobSearchResults: [],
     })
+    get().saveMessages()
     trackProductEvent('chat.send.started', get().userProfile?.user_id, {
       scenario: get().conversationMeta.scenario,
       input_type: type,
@@ -722,6 +923,17 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       payload.interview_round = interview.round
       payload.interview_position = interview.position
     }
+
+    writePendingChat({
+      requestId,
+      userMessageId: userMessage.id,
+      scenario: get().conversationMeta.scenario,
+      replaceFromMessageId: options?.replaceFromMessageId,
+      interviewMode: Boolean(interview?.active),
+      interviewRound: interview?.round,
+      interviewPosition: interview?.position,
+      startedAt: Date.now(),
+    })
 
     let fullContent = ''
     // Chat generation now uses the cloud-hosting private route: start once,
@@ -938,6 +1150,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       }
     } catch (error: any) {
       const streamErrorText = String(error?.message || error?.errMsg || error || '')
+      if (recoveredChatRequestIds.has(requestId)) return
       if (streamErrorText.includes('TUNNEL_SKIP_STREAMING')) {
         console.info('[Chat] streaming intentionally skipped; using non-streaming request')
       } else {
@@ -958,14 +1171,18 @@ export const usePincoStore = create<PincoState>((set, get) => ({
           // SSE may have completed at the server while its connection dropped.
           // Reuse request_id so the JSON endpoint replays, rather than executes,
           // the same turn. A partial stream is replaced by the authoritative full response.
-          const taskStartedAt = Date.now()
           let fallbackRes: any = null
-          let taskState: any = await apiRequest<any>(
+          const taskStartedAt = Date.now()
+          let taskState: any = await requestChatTaskState(
             '/api/v1/chat/tasks',
             'POST',
             payload,
-            { requireCallContainer: true }
+            taskStartedAt,
           )
+          if (taskState?.task_id) {
+            const pending = readPendingChat()
+            if (pending?.requestId === requestId) writePendingChat({ ...pending, taskId: String(taskState.task_id) })
+          }
           let lastVisibleContent = ''
           while (taskState?.status === 'queued' || taskState?.status === 'running') {
             const currentContent = String(taskState.content || '')
@@ -978,13 +1195,14 @@ export const usePincoStore = create<PincoState>((set, get) => ({
               throw new Error('CHAT_TASK_TIMEOUT: 等待模型回复超时，请重试上一问')
             }
             await new Promise((resolve) => setTimeout(resolve, 450))
-            taskState = await apiRequest<any>(
+            taskState = await requestChatTaskState(
               `/api/v1/chat/tasks/${encodeURIComponent(taskState.task_id)}?user_id=${encodeURIComponent(payload.user_id)}`,
               'GET',
               undefined,
-              { requireCallContainer: true }
+              taskStartedAt,
             )
           }
+          if (recoveredChatRequestIds.has(requestId)) return
           if (taskState?.status === 'completed') {
             fallbackRes = taskState.result
             if (typeof fallbackRes?.response === 'string') {
@@ -1019,10 +1237,11 @@ export const usePincoStore = create<PincoState>((set, get) => ({
         }
       }
 
+      if (recoveredChatRequestIds.has(requestId)) return
       if (fullContent && streamCompleted && !streamErrorReceived) {
         // Fallback succeeded
         const assistantMessage: MessageItem = {
-          id: `assistant-${Date.now()}`,
+          id: `assistant-${requestId}`,
           role: 'assistant',
           content: fullContent,
           type: type === 'interview' ? 'interview' : 'text',
@@ -1063,6 +1282,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
           set({ interviewState: null })
         }
         get().saveMessages()
+        writePendingChat(null)
         trackProductEvent('chat.send.succeeded', get().userProfile?.user_id, {
           scenario: get().conversationMeta.scenario,
           mode: 'call_container_polling',
@@ -1093,7 +1313,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
           messages: [
             ...get().messages,
             {
-              id: `assistant-${Date.now()}`,
+              id: `assistant-${requestId}`,
               role: 'assistant',
               content: assistantContent,
               type: type === 'interview' ? 'interview' : 'text',
@@ -1121,6 +1341,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
           streamingContent: '',
         })
         get().saveMessages()
+        writePendingChat(null)
         trackProductEvent('chat.send.failed', get().userProfile?.user_id, {
           scenario: get().conversationMeta.scenario,
           rate_limited: isRateLimited,
@@ -1128,6 +1349,7 @@ export const usePincoStore = create<PincoState>((set, get) => ({
       }
     } finally {
       if (streamRenderTimer) clearTimeout(streamRenderTimer)
+      if (readPendingChat()?.requestId === requestId) writePendingChat(null)
       set({ isSending: false, isStreaming: false })
     }
   },

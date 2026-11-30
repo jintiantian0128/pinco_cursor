@@ -220,9 +220,11 @@ const apiRequestInternal = async <T>(
   if (useCallContainer) {
     console.info('[API] callContainer', method, path, 'env=', CLOUD_ENV, 'service=', CLOUD_SERVICE)
     try {
-      // callContainer has no dependable timeout on every DevTools/base-library
-      // combination. Bound it so a stalled private-network route can fall back
-      // to the configured public HTTPS domain instead of leaving pages loading.
+      // CloudRun can take >20s to scale up from idle (observed in production).
+      // Keep ordinary API calls bounded, but allow durable chat-task requests
+      // enough time to survive a cold start; the caller retries them with the
+      // same idempotency key if the transport still fails.
+      const callContainerTimeoutMs = path.startsWith('/api/v1/chat/tasks') ? 45000 : 6000
       let callContainerTimeout: ReturnType<typeof setTimeout> | undefined
       const res = await Promise.race([
         wx.cloud.callContainer({
@@ -237,7 +239,7 @@ const apiRequestInternal = async <T>(
           data
         }),
         new Promise<never>((_, reject) => {
-          callContainerTimeout = setTimeout(() => reject(new Error('callContainer timed out after 6 seconds')), 6000)
+          callContainerTimeout = setTimeout(() => reject(new Error(`callContainer timed out after ${callContainerTimeoutMs} milliseconds`)), callContainerTimeoutMs)
         })
       ]).finally(() => {
         if (callContainerTimeout) clearTimeout(callContainerTimeout)

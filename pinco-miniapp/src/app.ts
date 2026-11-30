@@ -39,6 +39,7 @@ function App(props) {
 
   useDidShow(() => {
     const state = usePincoStore.getState()
+    state.recoverPendingChat().catch((error) => console.warn('[App] pending chat recovery failed', error))
     if (!state.userProfile?.user_id) bootstrap()
     else state.refreshCareerReminders().catch((error) => console.warn('[App] refresh career reminders failed', error))
   })
